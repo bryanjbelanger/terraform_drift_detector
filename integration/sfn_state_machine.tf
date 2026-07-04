@@ -1,0 +1,23 @@
+resource "aws_sfn_state_machine" "tfer--BedrockCircuitBreakerWorkflow" {
+  definition = "{\n  \"Comment\": \"Resilient Bedrock Multi-Model Routing - Circuit Breaker Pattern\",\n  \"StartAt\": \"GetCircuitStatus\",\n  \"States\": {\n    \"GetCircuitStatus\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"arn:aws:states:::dynamodb:getItem\",\n      \"Parameters\": {\n        \"TableName\": \"BedrockCircuitBreakerState\",\n        \"Key\": {\n          \"CircuitId\": {\n            \"S\": \"BedrockRoutingCircuit\"\n          }\n        }\n      },\n      \"ResultSelector\": {\n        \"Status.$\": \"$.Item.Status.S\"\n      },\n      \"ResultPath\": \"$.CircuitState\",\n      \"Next\": \"EvaluateCircuitStatus\"\n    },\n    \"EvaluateCircuitStatus\": {\n      \"Type\": \"Choice\",\n      \"Choices\": [\n        {\n          \"Variable\": \"$.CircuitState.Status\",\n          \"StringEquals\": \"OPEN\",\n          \"Next\": \"ReturnCircuitOpenFailure\"\n        }\n      ],\n      \"Default\": \"InvokeRoutingLambda\"\n    },\n    \"InvokeRoutingLambda\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"arn:aws:states:::lambda:invoke\",\n      \"Parameters\": {\n        \"FunctionName\": \"arn:aws:lambda:us-east-2:680135733856:function:DynamicRoutingLambda\",\n        \"Payload.$\": \"$\"\n      },\n      \"ResultSelector\": {\n        \"Payload.$\": \"$.Payload\"\n      },\n      \"ResultPath\": \"$.LambdaResponse\",\n      \"Next\": \"SuccessState\",\n      \"Catch\": [\n        {\n          \"ErrorEquals\": [\n            \"States.ALL\"\n          ],\n          \"ResultPath\": \"$.ExceptionError\",\n          \"Next\": \"TripCircuitBreaker\"\n        }\n      ]\n    },\n    \"TripCircuitBreaker\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"arn:aws:states:::dynamodb:putItem\",\n      \"Parameters\": {\n        \"TableName\": \"BedrockCircuitBreakerState\",\n        \"Item\": {\n          \"CircuitId\": {\n            \"S\": \"BedrockRoutingCircuit\"\n          },\n          \"Status\": {\n            \"S\": \"OPEN\"\n          },\n          \"TrippedAt\": {\n            \"S.$\": \"$$.State.EnteredTime\"\n          }\n        }\n      },\n      \"Next\": \"FailOnThrottling\"\n    },\n    \"FailOnThrottling\": {\n      \"Type\": \"Fail\",\n      \"Error\": \"CircuitBreakerTripped\",\n      \"Cause\": \"Upstream Bedrock limits exceeded. Circuit tripped to OPEN.\"\n    },\n    \"ReturnCircuitOpenFailure\": {\n      \"Type\": \"Fail\",\n      \"Error\": \"CircuitOpenException\",\n      \"Cause\": \"Execution rejected: The circuit breaker is currently OPEN.\"\n    },\n    \"SuccessState\": {\n      \"Type\": \"Pass\",\n      \"OutputPath\": \"$.LambdaResponse.Payload\",\n      \"End\": true\n    },\n    \"WaitBeforeRecovery\": {\n      \"Type\": \"Wait\",\n      \"Seconds\": 300,\n      \"Next\": \"ProbingRequest\"\n    },\n    \"ProbingRequest\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"arn:aws:states:::lambda:invoke\",\n      \"Parameters\": {\n        \"FunctionName\": \"DynamicRoutingLambda\",\n        \"Payload\": {\n          \"mode\": \"probe\"\n        }\n      },\n      \"Next\": \"CheckProbeResult\",\n      \"Catch\": [\n        {\n          \"ErrorEquals\": [\n            \"States.ALL\"\n          ],\n          \"Next\": \"WaitBeforeRecovery\"\n        }\n      ]\n    },\n    \"CheckProbeResult\": {\n      \"Type\": \"Choice\",\n      \"Choices\": [\n        {\n          \"Variable\": \"$.Payload.status\",\n          \"StringEquals\": \"SUCCESS\",\n          \"Next\": \"ResetCircuitTask\"\n        }\n      ],\n      \"Default\": \"WaitBeforeRecovery\"\n    },\n    \"ResetCircuitTask\": {\n      \"Type\": \"Task\",\n      \"Resource\": \"arn:aws:states:::dynamodb:updateItem\",\n      \"Parameters\": {\n        \"TableName\": \"BedrockCircuitBreakerState\",\n        \"Key\": {\n          \"CircuitId\": {\n            \"S\": \"BedrockRoutingCircuit\"\n          }\n        },\n        \"UpdateExpression\": \"SET #s = :status\",\n        \"ExpressionAttributeNames\": {\n          \"#s\": \"Status\"\n        },\n        \"ExpressionAttributeValues\": {\n          \":status\": {\n            \"S\": \"CLOSED\"\n          }\n        }\n      },\n      \"End\": true\n    }\n  }\n}\n"
+
+  encryption_configuration {
+    kms_data_key_reuse_period_seconds = "0"
+    type                              = "AWS_OWNED_KEY"
+  }
+
+  logging_configuration {
+    include_execution_data = "false"
+    level                  = "OFF"
+  }
+
+  name     = "BedrockCircuitBreakerWorkflow"
+  publish  = "false"
+  role_arn = "arn:aws:iam::680135733856:role/BedrockCircuitBreakerRole"
+
+  tracing_configuration {
+    enabled = "false"
+  }
+
+  type = "EXPRESS"
+}
