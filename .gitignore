@@ -44,3 +44,12 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Environment variables / secrets
+.env
+
