@@ -1,19 +1,17 @@
-import re
+import argparse
 import os
+import subprocess
 from pathlib import Path
+
+from dotenv import load_dotenv
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.tools import tool
 
 # LangChain imports
 from langchain_openai import ChatOpenAI
-
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.output_parsers import StrOutputParser
-
-from langgraph.graph import StateGraph, START, END
-from langchain_core.tools import tool
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
 from pydantic import SecretStr
-from dotenv import load_dotenv
-
-from langgraph.graph import MessagesState
 
 # Load environment variables (e.g., LM_STUDIO_BASE_URL, LM_STUDIO_MODEL)
 load_dotenv()
@@ -99,55 +97,192 @@ def read_file_contents(file_path: str) -> str:
     return content
 
 
-def analyze_terraform(state: MessagesState):
-    """Node that analyzes the Terraform contents provided in the messages."""
-    # We bind a system prompt to the LLM for this node
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", "You are a senior Terraform architect with over 15 years of experience. You are to review the provided Terraform plan/state file and identify any potential security risks."),
-        MessagesPlaceholder(variable_name="messages")
-    ])
-    
-    # Create the LCEL chain for this node
-    chain = prompt | llm
-    
-    # Invoke the chain using the current state's messages
+# --- Define Tools ---
+
+
+@tool
+def list_terraform_files(directory: str = "terraform") -> str:
+    """Lists all .tf files in the given directory."""
+    import glob
+
+    path = os.path.join(directory, "**/*.tf")
+    files = glob.glob(path, recursive=True)
+    return "\n".join(files)
+
+
+@tool
+def read_terraform_file(filepath: str) -> str:
+    """Reads the content of a Terraform file."""
+    try:
+        with open(filepath, "r") as f:
+            return f.read()
+    except Exception as e:
+        return f"Error reading file: {e}"
+
+
+@tool
+def write_terraform_file(filepath: str, content: str) -> str:
+    """Writes content to a Terraform file. Overwrites the file if it exists."""
+    try:
+        with open(filepath, "w") as f:
+            f.write(content)
+        return f"Successfully wrote to {filepath}"
+    except Exception as e:
+        return f"Error writing file: {e}"
+
+
+@tool
+def run_terraform_validate(directory: str = "terraform") -> str:
+    """Runs terraform validate in the given directory and returns the output."""
+    try:
+        result = subprocess.run(
+            ["terraform", "validate"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout
+    except subprocess.CalledProcessError as e:
+        return f"Error:\n{e.stderr}\nOutput:\n{e.stdout}"
+
+
+@tool
+def run_terraform_plan(directory: str = "terraform") -> str:
+    """Runs terraform plan in the given directory and returns the output."""
+    try:
+        result = subprocess.run(
+            ["terraform", "plan", "-no-color"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout
+    except subprocess.CalledProcessError as e:
+        return f"Error:\n{e.stderr}\nOutput:\n{e.stdout}"
+
+
+tools = [
+    list_terraform_files,
+    read_terraform_file,
+    write_terraform_file,
+    run_terraform_validate,
+    run_terraform_plan,
+]
+llm_with_tools = llm.bind_tools(tools)
+
+# --- Graph Nodes ---
+
+# Global flag for audit mode
+AUDIT_ONLY = False
+
+
+def agent(state: MessagesState):
+    """The main agent node that decides whether to use tools or answer."""
+    if AUDIT_ONLY:
+        system_prompt = (
+            "You are a senior Terraform architect with over 15 years of experience. "
+            "Your goal is to review the provided Terraform state/plan file and simply list any potential security risks. "
+            "Do NOT attempt to use tools or write any code. Just provide a clear, concise audit report."
+        )
+        # Bind the LLM without tools in audit mode
+        chain_llm = llm
+    else:
+        system_prompt = (
+            "You are an autonomous Terraform remediation agent with over 15 years of experience. "
+            "Your goal is to review a Terraform state/plan file for security risks, and then FIX those risks "
+            "by modifying the actual .tf source code using the provided tools. "
+            "After modifying the files, you MUST run terraform validate to ensure syntax is correct, "
+            "and then run terraform plan to confirm the changes will apply cleanly. "
+            "Only stop when the plan executes successfully with no errors."
+        )
+        chain_llm = llm_with_tools
+
+    prompt = ChatPromptTemplate.from_messages(
+        [("system", system_prompt), MessagesPlaceholder(variable_name="messages")]
+    )
+
+    chain = prompt | chain_llm
     response = chain.invoke({"messages": state["messages"]})
-    
-    # Return the AI response to be appended to the state
     return {"messages": [response]}
 
 
 def build_graph():
-    """Build and compile the LangGraph StateGraph."""
+    """Build and compile the LangGraph StateGraph with a ToolNode."""
     builder = StateGraph(MessagesState)
-    builder.add_node("analyze_terraform", analyze_terraform)
-    builder.add_edge(START, "analyze_terraform")
-    builder.add_edge("analyze_terraform", END)
+    builder.add_node("agent", agent)
+    builder.add_node("tools", ToolNode(tools))
+
+    builder.add_edge(START, "agent")
+    builder.add_conditional_edges("agent", tools_condition)
+    builder.add_edge("tools", "agent")
+
     return builder.compile()
+
 
 # Main execution
 if __name__ == "__main__":
-    graph = build_graph()
-    
-    from IPython.display import Image, display
-    display(Image(graph.get_graph().draw_mermaid_png()))
+    parser = argparse.ArgumentParser(description="Terraform Drift Detector")
+    parser.add_argument(
+        "--audit-only",
+        action="store_true",
+        help="Only list security concerns without making any changes.",
+    )
+    args = parser.parse_args()
 
-    # 1. Read the actual state file
+    if args.audit_only:
+        AUDIT_ONLY = True
+        print("Running in AUDIT ONLY mode. The agent will not modify files.")
+
+    graph = build_graph()
+    print("Graph Architecture (ASCII):")
+    print(graph.get_graph().draw_ascii())
+
+    # 1. Update the terraform state
+    print("Updating Terraform state...")
+    try:
+        subprocess.run(
+            ["terraform", "apply", "-refresh-only", "-auto-approve"],
+            cwd="terraform",
+            check=True,
+            capture_output=True,
+        )
+    except subprocess.CalledProcessError:
+        print(
+            "Warning: Failed to refresh state. Proceeding with existing state if available."
+        )
+
+    # 2. Read the actual state file
     state_file = "terraform/terraform.tfstate"
+    if not os.path.exists(state_file) and os.path.exists("terraform.tfstate"):
+        state_file = "terraform.tfstate"
+
     print(f"Reading state file: {state_file}")
     file_contents = read_file_contents(state_file)
-    
-    # 2. Initialize the graph state with a Human message containing the file contents
-    initial_state = {
-        "messages": [
-            ("user", f"Please review this Terraform state file for security risks:\n\n```json\n{file_contents}\n```")
-        ]
-    }
 
-    print("Invoking graph...")
+    # 2. Initialize the graph state
+    if AUDIT_ONLY:
+        user_prompt = f"Here is the current Terraform state file showing the deployed infrastructure:\n\n```json\n{file_contents}\n```\n\nPlease list any security risks you find. Do not make any changes."
+    else:
+        user_prompt = f"Here is the current Terraform state file showing the deployed infrastructure:\n\n```json\n{file_contents}\n```\n\n1. Identify security risks in this state.\n2. Use the `list_terraform_files` tool to find the source code.\n3. Read the files, then use the `write_terraform_file` tool to apply fixes.\n4. Run `run_terraform_validate` and `run_terraform_plan` until successful."
+
+    initial_state = {"messages": [("user", user_prompt)]}
+
+    print("Invoking agent graph (this may take a while)...")
+
     # 3. Run the graph
-    result = graph.invoke(initial_state)
-
-    print("\n--- Agent Response ---\n")
-    # 4. Print the content of the final message (the AI's response)
-    print(result["messages"][-1].content)
+    for event in graph.stream(initial_state):
+        for node, state in event.items():
+            print(f"\n--- Output from {node} ---")
+            last_message = state["messages"][-1]
+            if hasattr(last_message, "tool_calls") and last_message.tool_calls:
+                print(
+                    f"Tool Calls Requested: {[t['name'] for t in last_message.tool_calls]}"
+                )
+            elif hasattr(last_message, "content") and last_message.content:
+                print(
+                    last_message.content[:500] + "..."
+                    if len(last_message.content) > 500
+                    else last_message.content
+                )

@@ -6,3 +6,5 @@ ipython
 black
 flake8
 mypy
+
+dotenv
